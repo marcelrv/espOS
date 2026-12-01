@@ -319,6 +319,46 @@ reason is `software`. `last_reset` is `null` after any other kind of reset:
 power-on, a crash (the core dump tells that story), an update, or
 `POST /system/reboot`.
 
+### The crash streak
+
+Some crashes come back on every boot: something the firmware loads at start,
+such as a stored display layout, takes the device down before anyone can
+change it. The task watchdog and an OTA rollback don't help there, because
+the image is fine and the thing that crashes is data.
+
+`espos_health_crash_streak()` says how many boots in a row have ended that
+way. A crash is a panic, a CPU lockup, a hardware or task watchdog, or the
+policy's own restart. Every crash but the first has to come within the settle
+window of the boot before it, so a device that ran for a day and then panicked
+starts again at 1. The window is `CONFIG_ESPOS_HEALTH_SETTLE_S` (default
+120 s), or the policy's restart window (tick × (strikes + 1)) when that is
+longer, so a condition that restarts the device on every boot still adds up.
+It runs from the first call of the boot to `espos_health_crash_streak()` or
+`espos_health_policy_start()`, which `espos_init()` makes within moments of
+boot, before any other task can hold the health lock; a firmware that brings
+espOS up later moves the window by the same delay. A crash before that call,
+in `espos_log_init()` or `espos_config_init()`, still counts on the next boot
+that arms, but a device that crashes there on every boot never arms at all,
+so the streak cannot help it. The arming call keeps
+retrying the lock rather than giving up, so a boot through `espos_init()`
+always arms. A one-shot timer closes the window; should it fail to start,
+the watchdog tick closes it once it is due, or the next
+`espos_health_crash_streak()` call when the watchdog is off. A power-on, a
+user's reboot or an update ends the streak, and the value is 0 on any boot
+that isn't the result of a crash.
+
+```c
+if (espos_health_crash_streak() >= 3) {
+    /* start without the stored layout and keep it aside */
+}
+```
+
+espOS doesn't decide what to drop. Only the application knows what it loaded
+that could be at fault, so the threshold and the remedy are its own. The count
+lives in the same RTC memory as the reset record, so a power cut clears it,
+which is the right answer: pulling the power is not a crash.
+`GET /api/v1/system/info` shows it as `crash_streak`.
+
 ### Turning it off
 
 Set `espos_start_opts_t.health_watchdog = false`, or

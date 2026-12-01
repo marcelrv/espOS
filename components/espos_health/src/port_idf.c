@@ -33,6 +33,7 @@
 #define RECORD_MAGIC 0x6865616Cu /* health_policy.c writes it; the value is the contract */
 
 static RECORD_ATTR espos_health_reset_record_t s_record;
+static RECORD_ATTR espos_health_streak_record_t s_streak;
 
 uint32_t espos_health_port_now_ms(void)
 {
@@ -96,6 +97,52 @@ bool espos_health_port_record_take(espos_health_reset_record_t *out)
     }
     memset(&s_record, 0, sizeof(s_record));
     return ours;
+}
+
+espos_health_streak_record_t *espos_health_port_streak_record(void)
+{
+    return &s_streak;
+}
+
+bool espos_health_port_reset_was_crash(void)
+{
+    switch (esp_reset_reason()) {
+    case ESP_RST_PANIC:
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:
+    case ESP_RST_CPU_LOCKUP: /* RISC-V: a fault inside the panic handler */
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* One per boot (the settle window), so one timer, kept rather than deleted
+ * from its own callback. */
+esp_err_t espos_health_port_after(uint32_t delay_s, void (*cb)(void *arg), void *arg)
+{
+    static esp_timer_handle_t t;
+    if (t) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    const esp_timer_create_args_t args = {
+        .callback = cb,
+        .arg = arg,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "espos_settle",
+    };
+    esp_err_t err = esp_timer_create(&args, &t);
+    if (err != ESP_OK) {
+        t = NULL;
+        return err;
+    }
+    err = esp_timer_start_once(t, (uint64_t)delay_s * 1000000u);
+    if (err != ESP_OK) {
+        esp_timer_delete(t);
+        t = NULL;
+    }
+    return err;
 }
 
 esp_err_t espos_health_port_tick_start(uint32_t period_ms, void (*cb)(void *arg), void *arg)
