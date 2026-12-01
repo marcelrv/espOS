@@ -603,6 +603,19 @@ espos_sk_ws_url("/signalk/v1/stream", url, sizeof(url)); /* ws(s)://… */
   401 and 403 reported to the token machine, and `Accept: application/json`.
   `no_auth` leaves out the token, `no_report_unauthorized` keeps a 401 away
   from the token machine, and `accept` replaces the header (`""` for none).
+  `urgent` lets a request skip the queue for a connection slot (see below).
+* **Slots.** At most `CONFIG_ESPOS_SK_HTTP_MAX_CONCURRENT` requests (2) are
+  in flight, one more with the urgent slot below; a caller over that waits
+  up to its timeout for one to finish.
+  A command that must not wait behind fetches, such as an autopilot's
+  Standby, sets `urgent`, and the application turns on
+  `CONFIG_ESPOS_SK_HTTP_URGENT_SLOT`: one slot more, which only an urgent
+  request takes and only when the others are busy. It costs one socket
+  (the `CONFIG_LWIP_MAX_SOCKETS` floor rises by one). Over https the
+  device-wide TLS slot is still shared, and a request holds it from the
+  handshake until its reply is read and the connection closed, so an urgent
+  request can wait for another https request to finish. Its waits for a
+  slot and for the TLS slot together stay within its `timeout_ms`.
 * **The body limit.** The body is collected as it arrives and stops at
   `max_body`. Past that, `truncated` is set and the rest is read and thrown
   away. Never parse a truncated body; treat it as "the reply was too big"
@@ -629,7 +642,10 @@ espos_sk_ws_url("/signalk/v1/stream", url, sizeof(url)); /* ws(s)://… */
   change would otherwise open dozens. A caller over the limit waits up to its
   own `timeout_ms` for a slot.
 * **Which task.** The call blocks the calling task for up to `timeout_ms`
-  waiting for a slot plus `timeout_ms` on the network, and uses about 2 KiB
+  waiting for a slot, over https up to
+  `CONFIG_ESPOS_SK_TLS_HANDSHAKE_TIMEOUT_MS` more for the TLS slot (an
+  urgent request shares its `timeout_ms` between both waits), plus
+  `timeout_ms` on the network, and uses about 2 KiB
   of its stack. Call it from a task of your own. Never call it from the
   stream task (the `espos_sk_subscribe` and `espos_sk_put` callbacks), an
   `ESPOS_EVENT` handler, a Bluetooth callback or a web request handler.
