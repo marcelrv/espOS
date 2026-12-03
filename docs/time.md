@@ -167,7 +167,17 @@ so a boot log reads as it always did.
 | `sk.timestamps` | `true` | Put the measurement time on every delta. |
 
 `time.from_dhcp` needs `CONFIG_LWIP_DHCP_GET_NTP_SRV=y`, which
-`sdkconfig.d/espos.defaults` sets for every espOS firmware.
+`sdkconfig.d/espos.defaults` sets for every espOS firmware. It also sets
+`CONFIG_LWIP_SNTP_MAX_SERVERS=3`, lwIP's number of server slots. The servers a
+DHCP lease offers come first, then `time.server0` and `time.server1`. A lease
+clears the slots after its own servers, renewals included, so espOS lays them
+out again on every DHCP acknowledgement, whichever transport it arrives on;
+it does that by wrapping lwIP's `dhcp_set_ntp_servers()` at link time. The
+lease servers are those of the last acknowledgement that offered any, from any
+interface: one that offers none keeps them, as lwIP does, so a server from an
+earlier network can stay in front of the configured ones. Where the slots run out (a lease that offers
+more than one server, a firmware that sets fewer slots), the configured servers
+that do not fit are left out and logged by name.
 
 The SNTP keys are `restart_required`: re-arming a running client mid-poll is
 more disruption than a reboot.

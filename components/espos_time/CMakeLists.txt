@@ -50,4 +50,15 @@ idf_component_register(
     PRIV_REQUIRES ${priv_reqs}
     WHOLE_ARCHIVE)
 
+# lwIP's DHCP client hands every ACK's NTP servers to dhcp_set_ntp_servers(),
+# which clears the configured servers after them (renewals included) and
+# keeps a server from an earlier lease when an ACK carries none. Wrapping that
+# call is the one place every ACK can be seen, so port_idf.c lays the slots
+# out again each time. The -u keeps __wrap_ in the link however the archive
+# is pulled, because once the wrap is on lwIP's call needs it to exist.
+if(NOT target STREQUAL "linux" AND CONFIG_LWIP_DHCP_GET_NTP_SRV)
+    target_link_libraries(${COMPONENT_LIB} INTERFACE
+        "-Wl,--wrap=dhcp_set_ntp_servers" "-u __wrap_dhcp_set_ntp_servers")
+endif()
+
 espos_config_add_descriptor(config/time.json)

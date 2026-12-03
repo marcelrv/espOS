@@ -6,16 +6,21 @@
  * the network clock, settimeofday so the rest of the system agrees with us,
  * and RTC no-init memory to carry the time across a deep sleep.
  */
+#include <stdio.h>
 #include <string.h>
 #include <sys/time.h>
 #include <time.h>
 
 #include "esp_attr.h"
 #include "esp_log.h"
+#include "esp_netif.h"
 #include "esp_netif_sntp.h"
 #include "esp_sleep.h"
 #include "esp_system.h"
 #include "esp_timer.h"
+#include "lwip/apps/sntp.h"
+#include "lwip/ip4_addr.h"
+#include "lwip/ip_addr.h"
 #include "sdkconfig.h"
 
 #include "time_port.h"
@@ -41,6 +46,166 @@ int64_t espos_time_port_now_ms(void)
 static void (*s_sync_cb)(int64_t unix_ms);
 static bool s_sntp_inited;
 
+/* lwIP's SNTP server slots, kept by this file rather than esp_netif_sntp.
+ *
+ * lwIP keeps only the pointer sntp_setservername() is given, and polling
+ * starts on NETWORK_UP, long after espos_time_start()'s buffers are gone, so
+ * the names live here (64 bytes: time.server0/server1's maxLength + 1).
+ *
+ * With time.from_dhcp, every DHCP ACK -- the first lease, and every renewal of
+ * it -- hands lwIP the NTP servers it carries (dhcp_set_ntp_servers()), which
+ * writes them into slots 0..k-1 and clears every slot after them, configured
+ * names included. esp_netif_sntp puts its names back only on a Wi-Fi GOT_IP,
+ * which a renewal that keeps the address does not post. So espOS wraps
+ * dhcp_set_ntp_servers() (CMakeLists.txt): each ACK lays out the slots as
+ * [lease servers][time.server0, time.server1][empty], with no empty slot in
+ * front of a name (lwIP waits a full retry timeout on an empty one).
+ *
+ * The lease servers are those of the last ACK that offered any, from any
+ * interface. An ACK with none keeps them, as lwIP itself does: some routers
+ * send option 42 only on the first ACK, and with Wi-Fi and Ethernet both up
+ * one interface's ACK must not drop the other's server. A server from an
+ * earlier network can therefore stay in front of the configured names.
+ *
+ * Everything below is read and written only in the TCP/IP thread, the one
+ * place lwIP's slots may be touched: espos_time_port_sntp_init() and _deinit()
+ * get there through esp_netif_tcpip_exec(), and lwIP calls the wrapper from
+ * dhcp_recv(). */
+#define SNTP_NAME_LEN 64
+#define SNTP_SLOTS    ((size_t)SNTP_MAX_SERVERS)
+static char s_server_names[2][SNTP_NAME_LEN];
+static size_t s_n_names;
+static bool s_armed;            /* our client owns the slots */
+static bool s_from_dhcp;
+static size_t s_dropped_logged; /* names last reported as left out */
+
+/* One slot, written only when it differs: a rewrite restarts lwIP's lookup or
+ * request for that slot, and a renewal usually changes nothing. */
+static void slot_set_name(size_t i, const char *name)
+{
+    if (sntp_getservername((u8_t)i) != name) {
+        sntp_setservername((u8_t)i, name);
+    }
+}
+
+static void slot_set_addr(size_t i, const ip4_addr_t *addr)
+{
+    if (sntp_getservername((u8_t)i) == NULL && IP_IS_V4(sntp_getserver((u8_t)i)) &&
+        ip4_addr_eq(ip_2_ip4(sntp_getserver((u8_t)i)), addr)) {
+        return;
+    }
+    ip_addr_t a;
+    ip_addr_copy_from_ip4(a, *addr);
+    sntp_setserver((u8_t)i, &a);
+}
+
+static void slot_clear(size_t i)
+{
+    if (sntp_getservername((u8_t)i) != NULL || !ip_addr_isany(sntp_getserver((u8_t)i))) {
+        sntp_setserver((u8_t)i, NULL); /* clears the name too */
+    }
+}
+
+/* The lease servers already in the slots: the leading ones with an address
+ * and no name (sntp_setserver() clears the name; a named slot only ever holds
+ * its own lookup's address). Copied out, because placing rewrites them. */
+static size_t current_lease(ip4_addr_t *out)
+{
+    size_t k = 0;
+    while (k < SNTP_SLOTS && sntp_getservername((u8_t)k) == NULL &&
+           IP_IS_V4(sntp_getserver((u8_t)k)) && !ip_addr_isany(sntp_getserver((u8_t)k))) {
+        ip4_addr_copy(out[k], *ip_2_ip4(sntp_getserver((u8_t)k)));
+        k++;
+    }
+    return k;
+}
+
+/* Lays out every slot: `k` servers from the lease, then the configured names,
+ * then nothing. */
+static void place_servers(const ip4_addr_t *lease, size_t k)
+{
+    if (k > SNTP_SLOTS) {
+        k = SNTP_SLOTS;
+    }
+    for (size_t i = 0; i < k; i++) {
+        slot_set_addr(i, &lease[i]);
+    }
+    size_t placed = 0;
+    for (size_t i = k; i < SNTP_SLOTS; i++) {
+        if (placed < s_n_names) {
+            slot_set_name(i, s_server_names[placed++]);
+        } else {
+            slot_clear(i);
+        }
+    }
+    size_t dropped = s_n_names - placed;
+    if (dropped != s_dropped_logged) {
+        s_dropped_logged = dropped;
+        for (size_t i = placed; i < s_n_names; i++) {
+            ESP_LOGW(TAG, "NTP server %s left out: %u slot(s) taken by DHCP, CONFIG_LWIP_SNTP_MAX_SERVERS is %u",
+                     s_server_names[i], (unsigned)k, (unsigned)SNTP_SLOTS);
+        }
+    }
+}
+
+#if CONFIG_LWIP_DHCP_GET_NTP_SRV
+void __real_dhcp_set_ntp_servers(u8_t num, const ip4_addr_t *servers);
+
+/* Called by lwIP's DHCP client, in the TCP/IP thread, for every ACK with the
+ * NTP servers it carries (num may be 0). Like lwIP's own call, it comes from
+ * dhcp_handle_ack(), before the address conflict check binds the lease. */
+void __wrap_dhcp_set_ntp_servers(u8_t num, const ip4_addr_t *servers)
+{
+    if (!s_armed) {
+        __real_dhcp_set_ntp_servers(num, servers);
+        return;
+    }
+    if (!s_from_dhcp) {
+        return; /* time.from_dhcp off: a lease never touches the slots */
+    }
+    if (num > 0) {
+        place_servers(servers, num);
+    } else {
+        ip4_addr_t lease[SNTP_MAX_SERVERS];
+        place_servers(lease, current_lease(lease));
+    }
+}
+#endif
+
+struct sntp_arm {
+    const char *in[2];
+    bool from_dhcp;
+};
+
+static esp_err_t arm_api(void *ctx)
+{
+    const struct sntp_arm *arm = ctx;
+    size_t n = 0;
+    for (size_t i = 0; i < 2; i++) {
+        if (arm->in[i] && *arm->in[i]) {
+            snprintf(s_server_names[n], sizeof(s_server_names[n]), "%s", arm->in[i]);
+            n++;
+        }
+    }
+    s_n_names = n;
+    s_from_dhcp = arm->from_dhcp;
+    s_dropped_logged = 0;
+    s_armed = true;
+    /* Normally no transport has an address yet and the names start at slot 0.
+     * A lease that came first left its servers in front; with time.from_dhcp
+     * they stay. */
+    ip4_addr_t lease[SNTP_MAX_SERVERS];
+    place_servers(lease, s_from_dhcp ? current_lease(lease) : 0);
+    return ESP_OK;
+}
+
+static esp_err_t disarm_api(void *ctx)
+{
+    (void)ctx;
+    s_armed = false;
+    return ESP_OK;
+}
+
 /* Runs on IDF's SNTP task. esp_netif_sntp has already applied the time to the
  * system clock by the time this is called; we only forward it. */
 static void on_sntp_sync(struct timeval *tv)
@@ -56,40 +221,33 @@ esp_err_t espos_time_port_sntp_init(const char *server0, const char *server1, bo
     if (s_sntp_inited) {
         espos_time_port_sntp_deinit();
     }
-    const char *servers[2];
-    size_t n = 0;
-    if (server0 && *server0) {
-        servers[n++] = server0;
-    }
-    if (server1 && *server1 && n < 2) {
-        servers[n++] = server1;
-    }
-    if (n == 0 && !from_dhcp) {
+    bool any = (server0 && *server0) || (server1 && *server1);
+    if (!any && !from_dhcp) {
         return ESP_ERR_INVALID_ARG; /* nothing to ask */
     }
-    esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG_MULTIPLE(0, {});
-    cfg.num_of_servers = n;
-    for (size_t i = 0; i < n; i++) {
-        cfg.servers[i] = servers[i];
-    }
-    /* start=false: esp_netif_sntp_init() runs during espos_time_start(), which
+    /* No servers through esp_netif_sntp: this file owns lwIP's slots (above),
+     * so the names never index cfg.servers[] and esp_netif_sntp never puts
+     * its own copies back on top of ours.
+     * start=false: esp_netif_sntp_init() runs during espos_time_start(), which
      * is before any transport has an address. Polling begins on the first
      * NETWORK_UP instead, so the first packet has a route to travel on.
      * wait_for_sync=false: nothing here ever blocks waiting for a server. */
+    esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG_MULTIPLE(0, {});
     cfg.start = false;
     cfg.wait_for_sync = false;
     cfg.sync_cb = on_sntp_sync;
     cfg.server_from_dhcp = from_dhcp;
-    /* A DHCP-supplied server replaces the preconfigured list, so it has to be
-     * re-applied every time a lease arrives — a router reboot, a roam to
-     * another access point — or the device keeps asking a server the new
-     * network never offered. */
-    cfg.renew_servers_after_new_IP = from_dhcp;
-    cfg.ip_event_to_renew = IP_EVENT_STA_GOT_IP;
-    cfg.index_of_first_server = n;
     s_sync_cb = cb;
     esp_err_t err = esp_netif_sntp_init(&cfg);
     if (err != ESP_OK) {
+        s_sync_cb = NULL; /* esp_netif_sntp_init() cleans up after itself */
+        return err;
+    }
+    struct sntp_arm arm = { .in = { server0, server1 }, .from_dhcp = from_dhcp };
+    err = esp_netif_tcpip_exec(arm_api, &arm);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "SNTP servers not set: %s", esp_err_to_name(err));
+        esp_netif_sntp_deinit();
         s_sync_cb = NULL;
         return err;
     }
@@ -108,6 +266,10 @@ esp_err_t espos_time_port_sntp_start(void)
 void espos_time_port_sntp_deinit(void)
 {
     if (s_sntp_inited) {
+        if (esp_netif_tcpip_exec(disarm_api, NULL) != ESP_OK) {
+            ESP_LOGW(TAG, "SNTP slots not released");
+            s_armed = false; /* best effort: the wrapper hands back to lwIP */
+        }
         esp_netif_sntp_deinit();
         s_sntp_inited = false;
         s_sync_cb = NULL;
