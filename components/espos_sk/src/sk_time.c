@@ -17,6 +17,10 @@
  * offers espos_time_set() and this file calls it — the source knows the clock,
  * the clock knows nothing about its sources.
  *
+ * Not every navigation.datetime is the time: the device's own comes back from
+ * the server, and the subscription opens with the server's cached value, which
+ * outlives the source that sent it. sk_time_gate.c decides which to believe.
+ *
  * The subscription is dropped as soon as a better source succeeds. SNTP
  * outranks SK in espos_time's ranking anyway, so leaving it would be harmless;
  * dropping it also stops the server sending a value the device would only
@@ -30,6 +34,7 @@
 #include "espos_config.h"
 #include "espos_event.h"
 #include "espos_sk.h"
+#include "espos_sk_priv.h"
 #include "espos_time.h"
 #include "espos_time_policy.h"
 
@@ -37,6 +42,8 @@ static const char *TAG = "espos_sk";
 
 static int s_handle;      /* > 0 while subscribed */
 static bool s_registered; /* the TIME_SYNCED handler is installed */
+/* Stream task only: on_datetime() and espos_sk_time_stream_changed(). */
+static espos_sk_time_gate_t s_gate;
 
 static void unsubscribe(void)
 {
@@ -78,6 +85,20 @@ static void on_datetime(const espos_sk_update_t *u, void *arg)
         ESP_LOGD(TAG, "navigation.datetime not understood: %s", iso);
         return;
     }
+    const char *src = u->source ? u->source : "(no source)";
+    switch (espos_sk_time_gate_offer(&s_gate, u->source, ms)) {
+    case ESPOS_SK_TIME_OWN:
+        ESP_LOGD(TAG, "navigation.datetime from %s is our own: ignored", src);
+        return;
+    case ESPOS_SK_TIME_NEW:
+        ESP_LOGI(TAG, "navigation.datetime %s from %s: waiting for it to move on", iso, src);
+        return;
+    case ESPOS_SK_TIME_WAIT:
+        ESP_LOGD(TAG, "navigation.datetime %s from %s has not moved on", iso, src);
+        return;
+    case ESPOS_SK_TIME_TAKE:
+        break;
+    }
     /* espos_time refuses this if a higher-ranked source got there first, which
      * is exactly the wanted behaviour and needs no check here. */
     esp_err_t err = espos_time_set(ms, ESPOS_TIME_SRC_SK);
@@ -85,8 +106,13 @@ static void on_datetime(const espos_sk_update_t *u, void *arg)
         /* A better source has the clock: stop asking the server for one. */
         unsubscribe();
     } else if (err == ESP_OK) {
-        ESP_LOGI(TAG, "clock from the SignalK server: %s", iso);
+        ESP_LOGI(TAG, "clock from the SignalK server: %s (%s)", iso, src);
     }
+}
+
+void espos_sk_time_stream_changed(const char *own_label)
+{
+    espos_sk_time_gate_reset(&s_gate, own_label);
 }
 
 /* The clock was set by something. If it was not us, we are done. */
@@ -116,8 +142,9 @@ void espos_sk_time_start(void)
     }
     /* 60 s: the date does not change fast, and a device that has gone this
      * long without a clock is not in a hurry for the millisecond. The first
-     * value arrives with the subscription's initial state, so the wait is
-     * one round trip, not a minute. */
+     * value arrives with the subscription's initial state and is only the
+     * reference; a live source's next one sets the clock, so the wait is one
+     * period at most. */
     int h = espos_sk_subscribe("navigation.datetime", 60000, on_datetime, NULL);
     if (h <= 0) {
         ESP_LOGW(TAG, "no subscription slot for the clock fallback");
