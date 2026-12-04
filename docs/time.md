@@ -41,6 +41,15 @@ port 123 blocked, no uplink at all. That is the common case in an anchorage,
 not an edge case, which is why it is on by default. The subscription is dropped
 as soon as a better source succeeds.
 
+The fallback waits for a moving value. A subscription opens with the server's
+cached `navigation.datetime`, which outlives the source that sent it, so the
+first value from each `$source` is only a reference: the clock is set from the
+next value that source sends, if it is later. A live GPS sends one within a
+subscription period (60 s); a source that has gone away never does. Values
+under this device's own source label (its hostname) are ignored, so a device
+that publishes `navigation.datetime` itself never sets its clock from its own
+old value. Each new connection starts over.
+
 ### Deep sleep
 
 A device that naps between measurements stores the instant in RTC memory and

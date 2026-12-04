@@ -363,6 +363,31 @@ static inline bool espos_sk_update_hold_stale(uint32_t held_ms, bool can_ask, bo
  * unset, and stands down once a better source syncs (sk_time.c). */
 void espos_sk_time_start(void);
 void espos_sk_time_stop(void);
+/* The stream connected or dropped (sk_ws.c, on the stream task). own_label is
+ * the $source this device publishes under. */
+void espos_sk_time_stream_changed(const char *own_label);
+
+/* Which navigation.datetime values the fallback believes (sk_time_gate.c,
+ * pure): not this device's own, and only one whose $source has sent an earlier
+ * value on this connection. */
+#define ESPOS_SK_TIME_GATE_SOURCES 4
+typedef struct {
+    char own[40]; /* this device's source label; "" = none */
+    struct {
+        char src[64];    /* $source, truncated */
+        int64_t last_ms; /* 0 = slot free */
+    } seen[ESPOS_SK_TIME_GATE_SOURCES];
+    uint8_t next; /* slot claimed by the next new source */
+} espos_sk_time_gate_t;
+
+void espos_sk_time_gate_reset(espos_sk_time_gate_t *g, const char *own_label);
+typedef enum {
+    ESPOS_SK_TIME_TAKE, /* set the clock to it */
+    ESPOS_SK_TIME_OWN,  /* this device's own value */
+    ESPOS_SK_TIME_WAIT, /* first, repeated or earlier value from its source */
+} espos_sk_time_verdict_t;
+/* source may be NULL. */
+espos_sk_time_verdict_t espos_sk_time_gate_offer(espos_sk_time_gate_t *g, const char *source, int64_t ms);
 
 /* Message boundaries on the stream (sk_ws.c, pure). esp_transport_ws hands a
  * frame's payload back in pieces and reports only the CURRENT frame's length

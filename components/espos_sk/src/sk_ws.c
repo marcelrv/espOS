@@ -741,6 +741,7 @@ static void publish_health(void)
 static void set_stream_connected(bool up)
 {
     espos_sk_inbound_set_connected(up);
+    espos_sk_time_stream_changed(s.label); /* a new connection replays the server's cache */
     (void)espos_event_post(up ? ESPOS_EVENT_SK_STREAM_CONNECTED : ESPOS_EVENT_SK_STREAM_DISCONNECTED, NULL, 0);
 }
 
