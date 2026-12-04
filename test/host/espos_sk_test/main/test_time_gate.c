@@ -120,18 +120,56 @@ TEST_CASE("five live sources taking turns: the second round sets the clock", "[s
     TEST_ASSERT_EQUAL(ESPOS_SK_TIME_TAKE, offer(src[0], T0 + 5 * MIN));
 }
 
-TEST_CASE("a new source evicts the one seen longest ago", "[sk_time]")
+/* n sources taking turns, each value a period later than the one before:
+ * the offer that sets the clock, counted from 1; 0 if none does. */
+static int rotate(int n, int offers)
+{
+    char src[16];
+    fresh();
+    for (int k = 0; k < offers; k++) {
+        snprintf(src, sizeof(src), "s%d", k % n);
+        if (offer(src, T0 + k * MIN) == ESPOS_SK_TIME_TAKE) {
+            return k + 1;
+        }
+    }
+    return 0;
+}
+
+TEST_CASE("any number of sources taking turns sets the clock within a few rounds", "[sk_time]")
+{
+    for (int n = 2; n <= 300; n++) {
+        int at = rotate(n, 4 * n);
+        if (at == 0 || at > 3 * n) {
+            TEST_FAIL_MESSAGE("a rotation never set the clock");
+        }
+    }
+}
+
+TEST_CASE("with the slots full of stale sources, a live one still gets through", "[sk_time]")
 {
     char src[16];
     fresh();
     for (int i = 0; i < ESPOS_SK_TIME_GATE_SOURCES; i++) {
-        snprintf(src, sizeof(src), "s%d", i);
-        TEST_ASSERT_EQUAL(ESPOS_SK_TIME_NEW, offer(src, T0));
+        snprintf(src, sizeof(src), "stale%d", i);
+        TEST_ASSERT_EQUAL(ESPOS_SK_TIME_NEW, offer(src, T0 - 86400000 + i));
     }
-    TEST_ASSERT_EQUAL(ESPOS_SK_TIME_WAIT, offer("s0", T0)); /* s0 seen again: s1 is now the oldest */
-    TEST_ASSERT_EQUAL(ESPOS_SK_TIME_NEW, offer("extra", T0));
-    TEST_ASSERT_EQUAL(ESPOS_SK_TIME_TAKE, offer("s0", T0 + 1000)); /* kept */
-    TEST_ASSERT_EQUAL(ESPOS_SK_TIME_NEW, offer("s1", T0 + 1000));  /* forgotten */
+    TEST_ASSERT_EQUAL(ESPOS_SK_TIME_NEW, offer("gps.GP", T0));
+    TEST_ASSERT_EQUAL(ESPOS_SK_TIME_TAKE, offer("gps.GP", T0 + MIN));
+}
+
+TEST_CASE("two live sources taking turns past stale ones still set the clock", "[sk_time]")
+{
+    char src[16];
+    fresh();
+    for (int i = 0; i < ESPOS_SK_TIME_GATE_SOURCES - 1; i++) {
+        snprintf(src, sizeof(src), "stale%d", i);
+        TEST_ASSERT_EQUAL(ESPOS_SK_TIME_NEW, offer(src, T0 - 86400000 + i));
+    }
+    bool took = false;
+    for (int k = 0; k < 8 && !took; k++) {
+        took = offer(k % 2 ? "plotter.II" : "gps.GP", T0 + k * MIN) == ESPOS_SK_TIME_TAKE;
+    }
+    TEST_ASSERT_TRUE(took);
 }
 
 TEST_CASE("long $source names that differ only at the end stay apart", "[sk_time]")

@@ -22,10 +22,25 @@
  * either being live. The same value again proves nothing; one that goes
  * backwards becomes the new reference and is not taken either.
  *
- * The server lets one value per subscription period through for the whole
- * path, whichever source sent it, so sources take turns. A slot therefore
- * goes to a new source only by evicting the one seen longest ago, and there
- * are more slots than a boat has time sources.
+ * Remembering a source takes a slot, and there are only a few. Which one a
+ * new source may take has to work for two situations:
+ *
+ *  - Sources taking turns. The server passes one value per subscription
+ *    period for the whole path, whichever source sent it, so with several
+ *    live sources each one comes back only after the others have had a turn.
+ *    If every newcomer pushed out the oldest slot, a source would always be
+ *    forgotten just before its second value, and with more sources than slots
+ *    the clock would never be set.
+ *  - Sources that never send again. The cached values all arrive when the
+ *    stream connects; if they could fill the slots for good, a live source
+ *    arriving later would find no room.
+ *
+ * So once the slots are full, a newcomer normally takes the last slot and the
+ * others stay put, which serves the first case. Now and then (the 1st, 2nd,
+ * 4th, 8th ... newcomer) it takes one of the others instead, in turn, which
+ * clears out stale sources after a few newcomers. Because those evictions
+ * grow rarer, sources taking turns soon lose at most one held slot per round,
+ * and the rest come round again and are believed.
  *
  * Everything here runs on the stream task: the callback, and the reset on
  * every connect and disconnect (a new connection replays the cache).
@@ -76,22 +91,26 @@ espos_sk_time_verdict_t espos_sk_time_gate_offer(espos_sk_time_gate_t *g, const 
         return ESPOS_SK_TIME_WAIT;
     }
     uint64_t key = key_of(source);
-    uint32_t now = ++g->tick;
-    size_t victim = 0;
-    for (size_t i = 0; i < ESPOS_SK_TIME_GATE_SOURCES; i++) {
-        if (g->seen[i].last_ms > 0 && g->seen[i].key == key) {
+    for (size_t i = 0; i < g->used; i++) {
+        if (g->seen[i].key == key) {
             int64_t prev = g->seen[i].last_ms;
             g->seen[i].last_ms = ms;
-            g->seen[i].tick = now;
             return ms > prev ? ESPOS_SK_TIME_TAKE : ESPOS_SK_TIME_WAIT;
         }
-        if (g->seen[i].tick < g->seen[victim].tick) {
-            victim = i; /* a free slot has tick 0 and wins */
-        }
     }
-    /* First value from this source: remember it, believe nothing yet. */
-    g->seen[victim].key = key;
-    g->seen[victim].last_ms = ms;
-    g->seen[victim].tick = now;
+    /* First value from this source: remember it, believe nothing yet. Where
+     * it goes is the slot rule in the comment at the top. */
+    size_t i;
+    uint32_t c = g->used < ESPOS_SK_TIME_GATE_SOURCES ? 0 : ++g->overflow;
+    if (c == 0) {
+        i = g->used++;
+    } else if (c & (c - 1)) {
+        i = ESPOS_SK_TIME_GATE_SOURCES - 1; /* usually: the last slot, the others stay */
+    } else {
+        i = g->evict; /* 1st, 2nd, 4th, 8th ... newcomer: a held slot, in turn */
+        g->evict = (uint8_t)((g->evict + 1) % (ESPOS_SK_TIME_GATE_SOURCES - 1));
+    }
+    g->seen[i].key = key;
+    g->seen[i].last_ms = ms;
     return ESPOS_SK_TIME_NEW;
 }

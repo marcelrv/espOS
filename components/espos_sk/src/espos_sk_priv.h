@@ -375,10 +375,11 @@ typedef struct {
     char own[40]; /* this device's source label; "" = none */
     struct {
         uint64_t key;    /* hash of the $source */
-        int64_t last_ms; /* its last value; 0 = slot free */
-        uint32_t tick;   /* when it was last seen; the lowest is evicted */
+        int64_t last_ms; /* its last value */
     } seen[ESPOS_SK_TIME_GATE_SOURCES];
-    uint32_t tick;
+    uint8_t used;      /* slots taken */
+    uint8_t evict;     /* the held slot the next eviction takes */
+    uint32_t overflow; /* new sources since the slots filled */
 } espos_sk_time_gate_t;
 
 typedef enum {
