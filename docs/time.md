@@ -45,10 +45,11 @@ The fallback waits for a moving value. A subscription opens with the server's
 cached `navigation.datetime`, which outlives the source that sent it, so the
 first value from each `$source` is only a reference: the clock is set from the
 next value that source sends, if it is later. A live GPS sends one within a
-subscription period (60 s); a source that has gone away never does. Values
-under this device's own source label (its hostname) are ignored, so a device
-that publishes `navigation.datetime` itself never sets its clock from its own
-old value. Each new connection starts over.
+subscription period (60 s), or a few periods when several sources take turns
+(the server passes one value per period for the path); a source that has gone
+away never does. Values under this device's own source label (its hostname) are
+ignored, so a device that publishes `navigation.datetime` itself never sets its
+clock from its own old value. Each new connection starts over.
 
 ### Deep sleep
 

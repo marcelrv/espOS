@@ -90,8 +90,11 @@ static void on_datetime(const espos_sk_update_t *u, void *arg)
     case ESPOS_SK_TIME_OWN:
         ESP_LOGD(TAG, "navigation.datetime from %s is our own: ignored", src);
         return;
-    case ESPOS_SK_TIME_WAIT:
+    case ESPOS_SK_TIME_NEW:
         ESP_LOGI(TAG, "navigation.datetime %s from %s: waiting for it to move on", iso, src);
+        return;
+    case ESPOS_SK_TIME_WAIT:
+        ESP_LOGD(TAG, "navigation.datetime %s from %s has not moved on", iso, src);
         return;
     case ESPOS_SK_TIME_TAKE:
         break;

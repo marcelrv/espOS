@@ -151,7 +151,9 @@ static void load_cfg(void)
     if (espos_net_get_status(&ns) == ESP_OK) {
         snprintf(h, sizeof(h), "%s", ns.hostname);
     }
+    char was[sizeof(s.label)];
     lock();
+    memcpy(was, s.label, sizeof(was));
     s.enabled = en;
     s.batch_ms = batch;
     s.drain_per_s = drain;
@@ -161,6 +163,11 @@ static void load_cfg(void)
         snprintf(s.label, sizeof(s.label), "%s", h);
     } else {
         snprintf(s.label, sizeof(s.label), "espos-%s", espos_net_short_id());
+    }
+    if (strcmp(was, s.label) != 0) {
+        /* The clock fallback must know our echoes by the new name too. Same
+         * task as its callback, so this is not a race. */
+        espos_sk_time_stream_changed(s.label);
     }
     /* Buffer geometry changes rebuild the engine (buffered messages are lost). */
     if (!s.delta || msgs != s.buffer_msgs || bytes != s.buffer_bytes) {

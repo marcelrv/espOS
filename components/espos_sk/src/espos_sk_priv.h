@@ -363,29 +363,32 @@ static inline bool espos_sk_update_hold_stale(uint32_t held_ms, bool can_ask, bo
  * unset, and stands down once a better source syncs (sk_time.c). */
 void espos_sk_time_start(void);
 void espos_sk_time_stop(void);
-/* The stream connected or dropped (sk_ws.c, on the stream task). own_label is
- * the $source this device publishes under. */
+/* The stream connected or dropped, or the source label changed (sk_ws.c, on
+ * the stream task). own_label is the label this device publishes under. */
 void espos_sk_time_stream_changed(const char *own_label);
 
 /* Which navigation.datetime values the fallback believes (sk_time_gate.c,
  * pure): not this device's own, and only one whose $source has sent an earlier
  * value on this connection. */
-#define ESPOS_SK_TIME_GATE_SOURCES 4
+#define ESPOS_SK_TIME_GATE_SOURCES 8
 typedef struct {
     char own[40]; /* this device's source label; "" = none */
     struct {
-        char src[64];    /* $source, truncated */
-        int64_t last_ms; /* 0 = slot free */
+        uint64_t key;    /* hash of the $source */
+        int64_t last_ms; /* its last value; 0 = slot free */
+        uint32_t tick;   /* when it was last seen; the lowest is evicted */
     } seen[ESPOS_SK_TIME_GATE_SOURCES];
-    uint8_t next; /* slot claimed by the next new source */
+    uint32_t tick;
 } espos_sk_time_gate_t;
 
-void espos_sk_time_gate_reset(espos_sk_time_gate_t *g, const char *own_label);
 typedef enum {
     ESPOS_SK_TIME_TAKE, /* set the clock to it */
     ESPOS_SK_TIME_OWN,  /* this device's own value */
-    ESPOS_SK_TIME_WAIT, /* first, repeated or earlier value from its source */
+    ESPOS_SK_TIME_NEW,  /* the first value from its source: the reference */
+    ESPOS_SK_TIME_WAIT, /* the same or an earlier value than its source's last */
 } espos_sk_time_verdict_t;
+
+void espos_sk_time_gate_reset(espos_sk_time_gate_t *g, const char *own_label);
 /* source may be NULL. */
 espos_sk_time_verdict_t espos_sk_time_gate_offer(espos_sk_time_gate_t *g, const char *source, int64_t ms);
 
