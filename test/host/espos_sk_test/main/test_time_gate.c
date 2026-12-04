@@ -12,7 +12,7 @@
 #include "unity.h"
 #include "espos_sk_priv.h"
 
-#define T0 1796240536000LL /* 2026-12-02T19:42:16Z */
+#define T0  1796240536000LL /* 2026-12-02T19:42:16Z */
 #define MIN 60000LL
 
 static espos_sk_time_gate_t g;
