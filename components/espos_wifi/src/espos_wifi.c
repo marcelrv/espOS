@@ -49,6 +49,7 @@ static struct {
     bool scanning;
     uint32_t scan_done_ms;
     TimerHandle_t cfg_debounce;
+    int tx_power_dbm; /* wifi.tx_power as last handed to the driver; -1 = refused, not applied */
     /* Driver actions requested by the SM are queued under the lock and run
      * after it is released: driver calls may block on the WiFi task (or the
      * hosted RPC task), which itself needs to deliver events into the SM. */
@@ -59,6 +60,7 @@ static struct {
                ACT_PORTAL_START,
                ACT_PORTAL_STOP,
                ACT_FRESH_RECONNECT,
+               ACT_TX_POWER,
                ACT_DEINIT } type;
         espos_wifi_net_t net;
         uint32_t radio_gen;  /* radio_gen when queued */
@@ -363,6 +365,13 @@ static void stall_timer_cb(TimerHandle_t t)
 }
 
 /* wifi.stall_s; a non-zero value below the floor is raised to it. */
+static int load_tx_power_dbm(void)
+{
+    int32_t v = 0;
+    espos_config_get_i32(ESPOS_CFG_NS_WIFI, ESPOS_CFG_WIFI_TX_POWER, &v);
+    return (int)v;
+}
+
 static uint32_t load_stall_ms(void)
 {
     int32_t v = 1800;
@@ -511,6 +520,22 @@ static void drain_all(void)
             }
             break;
         }
+        case ACT_TX_POWER: {
+            lock();
+            int dbm = s.tx_power_dbm; /* the newest value, however many were queued */
+            unlock();
+            if (s.drv->set_tx_power(dbm) != ESP_OK) {
+                /* Forget it, so the next config change queues it again even
+                 * with the same value; the port also retries it on its own at
+                 * the next radio start or portal change. */
+                lock();
+                if (s.tx_power_dbm == dbm) {
+                    s.tx_power_dbm = -1;
+                }
+                unlock();
+            }
+            break;
+        }
         case ACT_DEINIT: {
             esp_err_t e = s.drv->deinit ? s.drv->deinit() : ESP_OK;
             lock();
@@ -568,8 +593,14 @@ static void cfg_debounce_cb(TimerHandle_t t)
     espos_wifi_cfg_t c;
     load_cfg(&c);
     uint32_t stall_ms = load_stall_ms();
+    int tx_power_dbm = load_tx_power_dbm();
     lock();
     s.stall.ms = stall_ms;
+    /* Applied at once, through the drainer like every other driver call. */
+    if (s.drv->set_tx_power && tx_power_dbm != s.tx_power_dbm && s.sm_ready) {
+        s.tx_power_dbm = tx_power_dbm;
+        queue_action(ACT_TX_POWER, NULL);
+    }
     /* Only what the station connects with: a power-save or portal tweak does
      * not make the old networks any likelier to work. New networks deserve a
      * full allowance, including the one restart. */
@@ -998,6 +1029,10 @@ esp_err_t espos_wifi_start(void)
             ESP_LOGI(TAG, "power save '%s' runs as '%s': 802.15.4 shares the radio", ps, effective);
         }
         s.drv->set_ps(effective);
+    }
+    s.tx_power_dbm = load_tx_power_dbm();
+    if (s.drv->set_tx_power) {
+        s.drv->set_tx_power(s.tx_power_dbm);
     }
 
     /* The SM sees deferred wrappers: driver calls run after the lock is

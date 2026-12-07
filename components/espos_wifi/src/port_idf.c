@@ -44,6 +44,48 @@ static bool s_portal_up;
 /* Counted on the event loop, zeroed on the espos_wifi task. */
 static atomic_int s_portal_clients;
 static bool s_inited;
+
+/* wifi.tx_power as the driver takes it (0.25 dBm steps), 0 = no limit of ours.
+ * s_tx_limited says whether the running driver has our limit, so going back
+ * to 0 knows to lift it; a driver restart starts from its default again.
+ * s_tx_pending says the driver refused the last attempt, so the same value
+ * asked for again still reaches it. */
+static int s_tx_qdbm;
+static bool s_tx_limited;
+static bool s_tx_pending;
+
+/* Has to run after esp_wifi_start(). Applied again after every mode change,
+ * since nothing promises the limit outlives one. `announce` logs the result,
+ * which is left out on the portal's mode changes. */
+static esp_err_t apply_tx_power(bool announce)
+{
+    if (!s_inited) {
+        s_tx_pending = false; /* d_init applies it */
+        return ESP_OK;
+    }
+    int q = s_tx_qdbm;
+    if (q == 0) {
+        if (!s_tx_limited) {
+            s_tx_pending = false;
+            return ESP_OK; /* the driver default already stands */
+        }
+        q = 84; /* lift ours: the driver holds this to the chip's and the country's own limit */
+    }
+    esp_err_t err = esp_wifi_set_max_tx_power((int8_t)q);
+    s_tx_pending = err != ESP_OK;
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "transmit power limit not set: %s", esp_err_to_name(err));
+        return err;
+    }
+    s_tx_limited = s_tx_qdbm != 0;
+    if (announce) {
+        int8_t got = 0;
+        (void)esp_wifi_get_max_tx_power(&got);
+        ESP_LOGI(TAG, "transmit power limit %s%d.%02d dBm", s_tx_limited ? "" : "lifted, now ", got / 4,
+                 (got % 4) * 25);
+    }
+    return ESP_OK;
+}
 static char s_ssid[33];     /* of the current association, for the GOT_IP line */
 static espos_wifi_fresh_t s_fresh; /* wifi.fresh_assoc */
 /* Cached rather than read in the event handler: the getter waits on the config
@@ -542,6 +584,7 @@ static esp_err_t p_portal_start(void *ctx)
         }
     }
 
+    (void)apply_tx_power(false); /* a failure is logged and retried on the next change */
     s_portal_up = true;
     espos_wifi_portal_dns_start(PORTAL_IP);
     ESP_LOGI(TAG, "portal up: join \"%s\" (%s) and open http://%s/", ssid, psk[0] ? "WPA2" : "open", PORTAL_IP);
@@ -558,6 +601,7 @@ static esp_err_t p_portal_stop(void *ctx)
     s_portal_up = false;
     atomic_store(&s_portal_clients, 0);
     esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);
+    (void)apply_tx_power(false);
     ESP_LOGI(TAG, "portal down");
     return err;
 }
@@ -704,6 +748,8 @@ static esp_err_t d_init(void)
     }
 #endif
     s_inited = true;
+    s_tx_limited = false; /* a fresh driver starts from its default */
+    (void)apply_tx_power(true);
     return ESP_OK;
 }
 
@@ -748,6 +794,18 @@ static esp_err_t d_set_ps(const char *mode)
     return esp_wifi_set_ps(ps);
 }
 
+static esp_err_t d_set_tx_power(int dbm)
+{
+    int q = espos_wifi_tx_power_qdbm(dbm);
+    if (q == s_tx_qdbm && !s_tx_pending) {
+        return ESP_OK;
+    }
+    /* Kept even when the driver refuses it: the next radio start or portal
+     * change tries it again, and so does the same value asked for again. */
+    s_tx_qdbm = q;
+    return apply_tx_power(true);
+}
+
 static const espos_wifi_driver_t k_driver = {
     .init = d_init,
     .deinit = d_deinit,
@@ -755,6 +813,7 @@ static const espos_wifi_driver_t k_driver = {
     .rssi = d_rssi,
     .scan_start = d_scan_start,
     .set_ps = d_set_ps,
+    .set_tx_power = d_set_tx_power,
     .portal_ip = PORTAL_IP,
     .stall_latch = &s_stall_latch,
     .fresh_reconnect = d_fresh_reconnect,
