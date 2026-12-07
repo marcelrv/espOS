@@ -18,6 +18,7 @@
 #include "esp_attr.h"
 #include "esp_coexist.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_random.h"
 #include "esp_wifi.h"
@@ -205,6 +206,10 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
             link.rssi = ap.rssi; /* we are on the event task, not under the SM lock */
         }
+        /* The signal at association, so a unit with a weak antenna can be told
+         * apart from a working one in the same spot by its log alone. */
+        ESP_LOGI(TAG, "associated with " MACSTR " on channel %u, RSSI %d dBm", MAC2STR(e->bssid),
+                 (unsigned)e->channel, link.rssi);
         espos_wifi_dispatch(ESPOS_WIFI_EV_STA_CONNECTED, &link);
         break;
     }
@@ -224,7 +229,17 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
             ESP_LOGD(TAG, "swallowing our own disconnect echo");
             break;
         }
-        ESP_LOGW(TAG, "disconnected: %d (%s)", reason, espos_wifi_reason_str(reason));
+        /* The driver names the AP it last tried and the RSSI it saw for it. Both
+         * are zero when no AP was tried at all (NO_AP_FOUND), so they are left
+         * out then. With an all-channel scan the driver may have tried several
+         * APs of the same SSID; only the last one is reported here. */
+        static const uint8_t no_bssid[6] = { 0 };
+        if (memcmp(e->bssid, no_bssid, sizeof(no_bssid)) != 0 && e->rssi != 0) {
+            ESP_LOGW(TAG, "disconnected: %d (%s), AP " MACSTR " RSSI %d dBm", reason,
+                     espos_wifi_reason_str(reason), MAC2STR(e->bssid), e->rssi);
+        } else {
+            ESP_LOGW(TAG, "disconnected: %d (%s)", reason, espos_wifi_reason_str(reason));
+        }
         espos_wifi_dispatch(ESPOS_WIFI_EV_STA_DISCONNECTED, &reason);
         break;
     }

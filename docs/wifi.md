@@ -42,7 +42,7 @@ When a connection fails, the status says why, as `reason: {code, text}`:
 |------|------|
 | 201  | network not in range (`NO_AP_FOUND`) |
 | 202  | wrong password (`AUTH_FAIL`) |
-| 2    | wrong password (auth expired) |
+| 2    | auth expired: no answer from access point, or it ended the session (`AUTH_EXPIRE`) |
 | 15   | wrong password (4-way handshake timeout) |
 | 204  | auth timed out, weak signal? (`HANDSHAKE_TIMEOUT`) |
 | 200  | lost beacon (out of range or AP off?) |
