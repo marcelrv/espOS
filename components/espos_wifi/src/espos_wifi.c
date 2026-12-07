@@ -49,7 +49,9 @@ static struct {
     bool scanning;
     uint32_t scan_done_ms;
     TimerHandle_t cfg_debounce;
-    int tx_power_dbm; /* wifi.tx_power as last handed to the driver; -1 = refused, not applied */
+    int tx_power_dbm;      /* wifi.tx_power as requested; what every retry applies */
+    bool tx_power_failed;  /* the driver refused the last attempt */
+    uint8_t tx_power_tries; /* refusals of the current request, for the bounded retry */
     /* Driver actions requested by the SM are queued under the lock and run
      * after it is released: driver calls may block on the WiFi task (or the
      * hosted RPC task), which itself needs to deliver events into the SM. */
@@ -349,6 +351,8 @@ static void on_status_changed(void *ctx)
  * setting that changes nothing the machine reports, and a backoff of up to
  * 600 s would make the threshold that much late. */
 #define STALL_TICK_MS 10000u
+/* A refused wifi.tx_power is tried again on the stall tick, this many times. */
+#define TX_POWER_RETRIES 3u
 
 static void drain(void);
 
@@ -360,6 +364,12 @@ static void stall_timer_cb(TimerHandle_t t)
     }
     lock();
     queue_stall_report_locked();
+    /* A refused transmit power limit is retried here: writing the same value
+     * again never reaches cfg_debounce_cb, which runs on changes only. */
+    if (s.tx_power_failed && s.tx_power_tries < TX_POWER_RETRIES) {
+        s.tx_power_failed = false;
+        queue_action(ACT_TX_POWER, NULL);
+    }
     unlock();
     drain();
 }
@@ -524,16 +534,24 @@ static void drain_all(void)
             lock();
             int dbm = s.tx_power_dbm; /* the newest value, however many were queued */
             unlock();
-            if (s.drv->set_tx_power(dbm) != ESP_OK) {
-                /* Forget it, so the next config change queues it again even
-                 * with the same value; the port also retries it on its own at
-                 * the next radio start or portal change. */
-                lock();
-                if (s.tx_power_dbm == dbm) {
-                    s.tx_power_dbm = -1;
+            esp_err_t e = s.drv->set_tx_power(dbm);
+            /* The request itself stays as it is, so a queued or later attempt
+             * applies the same value; only a configured 0 lifts the cap. A
+             * refusal is retried on the stall tick (bounded), and the port
+             * tries again on its own at the next radio start or portal change. */
+            lock();
+            if (s.tx_power_dbm == dbm) {
+                if (e == ESP_OK) {
+                    s.tx_power_failed = false;
+                    s.tx_power_tries = 0;
+                } else {
+                    s.tx_power_failed = true;
+                    if (s.tx_power_tries < UINT8_MAX) {
+                        s.tx_power_tries++;
+                    }
                 }
-                unlock();
             }
+            unlock();
             break;
         }
         case ACT_DEINIT: {
@@ -599,6 +617,8 @@ static void cfg_debounce_cb(TimerHandle_t t)
     /* Applied at once, through the drainer like every other driver call. */
     if (s.drv->set_tx_power && tx_power_dbm != s.tx_power_dbm && s.sm_ready) {
         s.tx_power_dbm = tx_power_dbm;
+        s.tx_power_failed = false;
+        s.tx_power_tries = 0;
         queue_action(ACT_TX_POWER, NULL);
     }
     /* Only what the station connects with: a power-save or portal tweak does
@@ -1031,8 +1051,11 @@ esp_err_t espos_wifi_start(void)
         s.drv->set_ps(effective);
     }
     s.tx_power_dbm = load_tx_power_dbm();
-    if (s.drv->set_tx_power) {
-        s.drv->set_tx_power(s.tx_power_dbm);
+    s.tx_power_failed = false;
+    s.tx_power_tries = 0;
+    if (s.drv->set_tx_power && s.drv->set_tx_power(s.tx_power_dbm) != ESP_OK) {
+        s.tx_power_failed = true; /* retried on the stall tick */
+        s.tx_power_tries = 1;
     }
 
     /* The SM sees deferred wrappers: driver calls run after the lock is
