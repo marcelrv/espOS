@@ -115,13 +115,12 @@ I (918) espos_wifi: transmit power limit 11.00 dBm
 ```
 
 Setting it back to `0` lifts the cap again (`transmit power limit lifted,
-now 20.00 dBm`). The cap survives the portal coming up and going down. If
-the driver refuses a value at start-up or when the setting changes, for
-example while the radio is starting, it is tried again every 10 s, three
-attempts in all, and again at the next radio start or portal change. A
-refusal while the portal comes up or goes down is only logged (`transmit
-power limit not set`) and waits for the next portal change, radio start or
-setting change. Either way the setting itself stays as configured.
+now 20.00 dBm`). The cap survives the portal coming up and going down.
+The driver can refuse a value, for example while the radio is starting; the
+log then shows `transmit power limit not set`. It is tried again at the next
+radio start or portal change, and a value refused at start-up or on a
+setting change also on a 10 s tick, for a few attempts. The setting itself
+stays as configured.
 
 A lower cap is mostly a diagnostic. The radio draws its largest current
 peaks while it transmits, and a weak supply or regulator can sag right then:
