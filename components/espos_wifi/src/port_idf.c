@@ -245,13 +245,21 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
             }
         }
         wifi_ap_record_t ap;
-        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        bool have_rssi = esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
+        if (have_rssi) {
             link.rssi = ap.rssi; /* we are on the event task, not under the SM lock */
         }
         /* The signal at association, so a unit with a weak antenna can be told
-         * apart from a working one in the same spot by its log alone. */
-        ESP_LOGI(TAG, "associated with " MACSTR " on channel %u, RSSI %d dBm", MAC2STR(e->bssid),
-                 (unsigned)e->channel, link.rssi);
+         * apart from a working one in the same spot by its log alone. Left out
+         * when the lookup failed (the link already gone, say): 0 would read as
+         * a very strong signal. */
+        if (have_rssi) {
+            ESP_LOGI(TAG, "associated with " MACSTR " on channel %u, RSSI %d dBm", MAC2STR(e->bssid),
+                     (unsigned)e->channel, link.rssi);
+        } else {
+            ESP_LOGI(TAG, "associated with " MACSTR " on channel %u", MAC2STR(e->bssid),
+                     (unsigned)e->channel);
+        }
         espos_wifi_dispatch(ESPOS_WIFI_EV_STA_CONNECTED, &link);
         break;
     }
